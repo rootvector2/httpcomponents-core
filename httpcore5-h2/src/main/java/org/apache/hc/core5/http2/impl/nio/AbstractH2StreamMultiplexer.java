@@ -546,7 +546,14 @@ abstract class AbstractH2StreamMultiplexer implements Identifiable, HttpConnecti
             } else {
                 // RST_STREAM is not subject to flow control
                 for (final Iterator<H2Stream> it = streams.iterator(); it.hasNext(); ) {
-                    it.next().resetIfCancelled();
+                    final H2Stream stream = it.next();
+                    stream.resetIfCancelled();
+                    if (stream.isClosedPastLingerDeadline()) {
+                        streams.dropStreamId(stream.getId());
+                        stream.releaseResources();
+                        it.remove();
+                        requestSessionOutput();
+                    }
                 }
             }
             final int pendingOutputRequests = outputRequests.get();
@@ -827,9 +834,8 @@ abstract class AbstractH2StreamMultiplexer implements Identifiable, HttpConnecti
                     throw new H2ConnectionException(H2Error.PROTOCOL_ERROR, "Illegal stream id: " + streamId);
                 }
                 final H2Stream stream = streams.lookupValid(streamId);
-                if (resetIfExpired(stream, nowNanos)) {
-                    break;
-                }
+                // The stream is reset, but the frame still counts against the connection window.
+                resetIfExpired(stream, nowNanos);
                 try {
                     consumeDataFrame(frame, stream);
                 } catch (final H2StreamResetException ex) {
@@ -868,7 +874,10 @@ abstract class AbstractH2StreamMultiplexer implements Identifiable, HttpConnecti
                     }
                 } else if (stream.isLocalClosed() && stream.isRemoteClosed()) {
                     throw new H2ConnectionException(H2Error.STREAM_CLOSED, "Stream closed");
-                } else if (stream.isReserved()) {
+                } else if (stream.isReserved() && !stream.isLocalReset()) {
+                    // A stream refused or reset before activation remains flagged as reserved
+                    // and has already been released; activating it for HEADERS in flight would
+                    // count it as opened with no matching close.
                     stream.activate();
                     streams.resetIfExceedsMaxConcurrentLimit(stream, localConfig.getMaxConcurrentStreams());
                 }
@@ -903,9 +912,9 @@ abstract class AbstractH2StreamMultiplexer implements Identifiable, HttpConnecti
                 }
 
                 final H2Stream stream = streams.lookupValid(streamId);
-                if (resetIfExpired(stream, nowNanos)) {
-                    break;
-                }
+                // The stream is reset, but the header block must still be completed and decoded:
+                // the continuation state and the HPACK dynamic table are connection-scoped.
+                resetIfExpired(stream, nowNanos);
                 try {
                     consumeContinuationFrame(frame, stream);
                 } catch (final H2StreamResetException ex) {
@@ -1067,9 +1076,8 @@ abstract class AbstractH2StreamMultiplexer implements Identifiable, HttpConnecti
                 }
 
                 final H2Stream stream = streams.lookupValid(streamId);
-                if (resetIfExpired(stream, nowNanos)) {
-                    break;
-                }
+                // As with CONTINUATION, the header block must still be decoded.
+                resetIfExpired(stream, nowNanos);
                 if (stream.isRemoteClosed()) {
                     stream.localReset(new H2StreamResetException(H2Error.STREAM_CLOSED, "Stream closed"));
                     break;
@@ -1353,6 +1361,7 @@ abstract class AbstractH2StreamMultiplexer implements Identifiable, HttpConnecti
         }
         applyRemoteSettings(configBuilder.build());
     }
+
     private void produceOutput() throws HttpException, IOException {
         for (final Iterator<H2Stream> it = streams.iterator(); it.hasNext(); ) {
             final H2Stream stream = it.next();
